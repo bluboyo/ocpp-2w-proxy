@@ -12,6 +12,7 @@ import websockets.asyncio.server
 
 from enum import IntEnum
 import ssl
+import uuid
 import argparse
 import configparser
 
@@ -108,19 +109,15 @@ class OCPP2WProxy:
             )
             logger.info(f"Connected to primary server @ {primary_url}")
 
-            # Connect to secondary server if it is enabled.
-            if secondary_url:
-                self.secondary_connection = await websockets.connect(
-                    uri=secondary_url,
-                    user_agent_header=user_agent,
-                    additional_headers=headers,
-                    subprotocols=[subprotocols],
-                )
-                logger.info(f"{self.charger_id} Connected to secondary server @ {secondary_url}")
-            else:
-                self.secondary_connection = None
+            # The secondary server is optional. It is connected (and reconnected) in the
+            # background by secondary_supervisor(), so an outage there never takes down the
+            # charger's connection to the primary server.
+            self.secondary_connection = None
+            self._sec_args = dict(user_agent_header=user_agent, additional_headers=headers, subprotocols=[subprotocols])
+            self._secondary_url = secondary_url
+            if not secondary_url:
                 logger.info(f"{self.charger_id} Secondary server not enabled")
-            
+
             # Create tasks to handle the charger. Each task each to handle receiving messages from
             # the charger, and the (one or two) CSMSes, and finally a watch dog task to take down
             # connections if connection goes stale.
@@ -128,8 +125,8 @@ class OCPP2WProxy:
             self.tasks = []
             self.tasks.append(asyncio.create_task(self.receive_charger_messages()))
             self.tasks.append(asyncio.create_task(self.receive_primary_messages()))
-            if self.secondary_connection is not None:
-                self.tasks.append(asyncio.create_task(self.receive_secondary_messages()))
+            if self._secondary_url:
+                self.tasks.append(asyncio.create_task(self.secondary_supervisor()))
             #self.tasks.append(asyncio.create_task(self.watchdog()))
 
             # Wait for tasks to complete
@@ -172,8 +169,9 @@ class OCPP2WProxy:
                 # If it is a Call (2), we will send it to both primary and secondary (if connected)
                 if message_type == OCPPMessageType.Call:
                     await self.primary_connection.send(message)
-                    if self.secondary_connection:
-                        await self.secondary_connection.send(message)
+                    if '"BootNotification"' in message:
+                        self._last_boot = message
+                    await self.send_secondary(message)
                 elif message_type == OCPPMessageType.CallResult or message_type == OCPPMessageType.CallError:
                     if message_id in self.primary_call_ids:
                         logger.info(f"{self.charger_id} ^ : Result/Error forwarded to primary")
@@ -182,7 +180,7 @@ class OCPP2WProxy:
                     elif message_id in self.secondary_call_ids:
                         logger.info(f"{self.charger_id} ^ : Result/Error forwarded to secondary")
                         self.secondary_call_ids.remove(message_id)
-                        await self.secondary_connection.send(message)
+                        await self.send_secondary(message)
                     else:
                         logger.error(f"{self.charger_id} ^: Received CallResult/CallError against unknown message id {message_id}")
                 else:
@@ -211,7 +209,10 @@ class OCPP2WProxy:
         try:
             while True:
                 # Wait for a message from the secondary server
-                message = await self.secondary_connection.recv()
+                conn = self.secondary_connection
+                if conn is None:
+                    return
+                message = await conn.recv()
                 logger.info(f"{self.charger_id} v (sec) : {message}")
 
                 [message_type, message_id] = OCPP2WProxy.decode_ocpp_message(message)
@@ -224,6 +225,41 @@ class OCPP2WProxy:
                 # These are silently ignored.
         except Exception as e:
             logger.error(f"{self.charger_id} Error in receive_secondary_messages: {e}")
+
+    async def send_secondary(self, message):
+        """Send to the secondary server if connected. A failure only drops the secondary link."""
+        conn = self.secondary_connection
+        if conn is None:
+            return
+        try:
+            await conn.send(message)
+        except Exception as e:
+            logger.warning(f"{self.charger_id} secondary send failed ({e}); will reconnect")
+            self.secondary_connection = None
+            try:
+                await conn.close()
+            except Exception:
+                pass
+
+    async def secondary_supervisor(self):
+        """Keep the connection to the secondary server up, reconnecting every 30 s."""
+        while True:
+            try:
+                conn = await websockets.connect(uri=self._secondary_url, open_timeout=15, **self._sec_args)
+                self.secondary_connection = conn
+                logger.info(f"{self.charger_id} Connected to secondary server @ {self._secondary_url}")
+                # A secondary that (re)connects after the charger booted has missed its
+                # BootNotification. Replay it with a proxy-owned message id (reply is ignored).
+                boot = getattr(self, "_last_boot", None)
+                if boot:
+                    j = json.loads(boot)
+                    j[1] = "proxy-" + str(uuid.uuid4())
+                    await conn.send(json.dumps(j))
+                await self.receive_secondary_messages()
+            except Exception as e:
+                logger.warning(f"{self.charger_id} secondary unavailable: {e}")
+            self.secondary_connection = None
+            await asyncio.sleep(30)
 
     async def watchdog(self):
         """Watch time vs. timestamp updated by receiving messages from charger."""
@@ -243,6 +279,12 @@ async def on_connect(websocket: websockets.asyncio.server.ServerConnection):
     path = websocket.request.path
     charger_id = path.strip("/")
     logger.info(f'{charger_id} connection request')
+    # Optional allow-list of charger ids (protects against other devices on the network)
+    allowed = [x.strip() for x in config.get("host", "allowed_chargers", fallback="").split(",") if x.strip()]
+    if allowed and charger_id not in allowed:
+        logger.warning(f'{charger_id} rejected: not in allowed_chargers')
+        await websocket.close(1008, "charger not allowed")
+        return
 
     try:
         # Delete any existing charger setup
@@ -259,7 +301,7 @@ async def on_connect(websocket: websockets.asyncio.server.ServerConnection):
     except Exception as e:
         logger.error(f'{charger_id} Error creating OCPP2WProxy: {e}')
     finally:
-        logger.info("f{charger_id} closed/done")
+        logger.info(f"{charger_id} closed/done")
 
 
 # Main. Decode arguments, setup handler
