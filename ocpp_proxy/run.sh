@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+O=/data/options.json
+P=$(jq -r .primary_server $O); S=$(jq -r '.secondary_server // ""' $O)
+A=$(jq -r '.allowed_chargers // ""' $O); L=$(jq -r .log_level $O)
+{
+echo "[logging]"; echo "proxy = $L"; echo "websockets.client = WARNING"; echo "websockets.server = WARNING"
+echo "[host]"; echo "addr = 0.0.0.0"; echo "port = 8321"; echo "ping_timeout = 60"
+echo "watchdog_stale = 500"; echo "watchdog_interval = 100"; echo "allowed_chargers = $A"
+echo "[ext-server]"; echo "server = $P"
+if [ -n "$S" ]; then echo "secondary_server = $S"; fi
+} > /tmp/proxy.ini
+echo "OCPP-proxy: primary=$P secondary=${S:-none} allowed=${A:-all}"
+exec python3 -u /app/ocpp_2w_proxy.py --config /tmp/proxy.ini
