@@ -9,3 +9,7 @@ Point the charger's OCPP endpoint at `ws://<home-assistant-ip>:8321`. The charge
 - **allowed_chargers** (optional) – comma-separated charger ids allowed to connect. Empty allows all.
 
 To go back to a direct connection, set the charger's OCPP endpoint back to the primary server.
+
+
+## secondary_blocked_actions (1.1.0)
+OCPP actions from the secondary server that never reach the charger (default `SetChargingProfile,ClearChargingProfile`). They are answered `Accepted` towards the secondary. This keeps the primary (e.g. Ferroamp EnergyHub) as the only one that sets the charging current; a manufacturer cloud's TxProfile would otherwise override the primary's TxDefaultProfile. Other commands from the secondary (ChangeAvailability, Reset, Remote start/stop, UnlockConnector, TriggerMessage …) are still forwarded. Set to an empty string to forward everything.

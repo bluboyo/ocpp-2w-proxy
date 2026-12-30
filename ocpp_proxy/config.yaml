@@ -1,5 +1,5 @@
 name: OCPP-proxy (Aura)
-version: "1.0.1"
+version: "1.1.0"
 slug: ocpp_proxy
 description: Two-way OCPP 1.6J proxy – one charger to two central systems (primary controls, secondary gets a copy). Based on ocpp-balanz/ocpp-2w-proxy with fixes.
 url: https://github.com/bluboyo/ocpp-2w-proxy
@@ -17,9 +17,11 @@ options:
   primary_server: "wss://ocpp.charge.space/ocpp"
   secondary_server: ""
   allowed_chargers: ""
+  secondary_blocked_actions: "SetChargingProfile,ClearChargingProfile"
   log_level: "INFO"
 schema:
   primary_server: str
   secondary_server: str?
   allowed_chargers: str?
+  secondary_blocked_actions: str?
   log_level: list(DEBUG|INFO|WARNING|ERROR)

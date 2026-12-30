@@ -217,10 +217,20 @@ class OCPP2WProxy:
 
                 [message_type, message_id] = OCPP2WProxy.decode_ocpp_message(message)
                 if message_type == OCPPMessageType.Call:
-                    # Record the message_id 
+                    # Actions the secondary may not send to the charger (default: charging profiles,
+                    # so that only the primary controls the charging current). They are answered
+                    # "Accepted" towards the secondary and never reach the charger.
+                    action = json.loads(message)[2]
+                    blocked = [a.strip() for a in config.get("ext-server", "secondary_blocked_actions",
+                               fallback="SetChargingProfile,ClearChargingProfile").split(",") if a.strip()]
+                    if action in blocked:
+                        logger.info(f"{self.charger_id} v (sec) : {action} blocked (only primary controls current)")
+                        await self.send_secondary(json.dumps([3, message_id, {"status": "Accepted"}]))
+                        continue
+                    # Record the message_id
                     self.secondary_call_ids.add(message_id)
                     # Send it to the charger
-                    await self.ws.send(message) 
+                    await self.ws.send(message)
                 # Note! We do not forward CallResults or CallErrors from the secondary server
                 # These are silently ignored.
         except Exception as e:
