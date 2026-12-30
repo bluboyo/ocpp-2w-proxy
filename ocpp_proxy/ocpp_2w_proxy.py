@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import time
 from typing import Tuple
 import json
@@ -28,6 +29,50 @@ logger = logging.getLogger("proxy")
 
 class OCPP2WProxy: # Forward declaration
     pass
+
+class SecondaryState:
+    """What the proxy must remember about the secondary server, per charger. Lives across
+    reconnects, and across restarts for the parts saved in state_dir."""
+    instances: dict = {}
+
+    @classmethod
+    def get(cls, charger_id):
+        if charger_id not in cls.instances:
+            cls.instances[charger_id] = cls(charger_id)
+        return cls.instances[charger_id]
+
+    def __init__(self, charger_id):
+        state_dir = config.get("host", "state_dir", fallback="")
+        self.path = os.path.join(state_dir, f"state-{charger_id}.json") if state_dir else None
+        self.tx = {}            # connector -> the secondary's transaction id
+        self.prim_tx = {}       # transaction id used by the charger -> connector
+        self.queue = []         # Start/StopTransaction not yet delivered to the secondary
+        self.interval = 0       # MeterValueSampleInterval asked for by the secondary
+        self.last_meter = {}    # connector -> time of the last forwarded periodic MeterValues
+        self.starts = {}        # message id -> connector, StartTransaction awaiting replies
+        self.not_before = 0     # do not connect to the secondary before this time
+        try:
+            if self.path:
+                with open(self.path) as f:
+                    d = json.load(f)
+                self.tx = {int(k): v for k, v in d["tx"].items()}
+                self.prim_tx = {int(k): v for k, v in d["prim_tx"].items()}
+                self.queue = d["queue"]
+                self.interval = d["interval"]
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            logger.warning(f"{charger_id} could not read saved state: {e}")
+
+    def save(self):
+        if not self.path:
+            return
+        try:
+            with open(self.path + ".tmp", "w") as f:
+                json.dump({"tx": self.tx, "prim_tx": self.prim_tx, "queue": self.queue, "interval": self.interval}, f)
+            os.replace(self.path + ".tmp", self.path)
+        except Exception as e:
+            logger.warning(f"could not save state: {e}")
 
 class OCPPMessageType(IntEnum):
     Call = 2
@@ -60,6 +105,7 @@ class OCPP2WProxy:
         # Initialize table of CSMS call ids sent to the charger in order to respond back 
         self.primary_call_ids = set()
         self.secondary_call_ids = set()
+        self.sec = SecondaryState.get(charger_id)
 
         # Insert new OCPP2WProxy instance in the (static) dict of instances.
         self.proxy_list[charger_id] = self
@@ -113,6 +159,9 @@ class OCPP2WProxy:
             # background by secondary_supervisor(), so an outage there never takes down the
             # charger's connection to the primary server.
             self.secondary_connection = None
+            self._prim_starts = {}
+            self._last_status = {}
+            self._queue_event = asyncio.Event()
             self._sec_args = dict(user_agent_header=user_agent, additional_headers=headers, subprotocols=[subprotocols])
             self._secondary_url = secondary_url
             if not secondary_url:
@@ -171,7 +220,9 @@ class OCPP2WProxy:
                     await self.primary_connection.send(message)
                     if '"BootNotification"' in message:
                         self._last_boot = message
-                    await self.send_secondary(message)
+                    elif '"StatusNotification"' in message:
+                        self._last_status[json.loads(message)[3].get("connectorId")] = message
+                    await self.call_to_secondary(message)
                 elif message_type == OCPPMessageType.CallResult or message_type == OCPPMessageType.CallError:
                     if message_id in self.primary_call_ids:
                         logger.info(f"{self.charger_id} ^ : Result/Error forwarded to primary")
@@ -199,6 +250,8 @@ class OCPP2WProxy:
                 if message_type == OCPPMessageType.Call:
                     # Record the message_id 
                     self.primary_call_ids.add(message_id)
+                else:
+                    self.learn_primary_tx(message)
 
                 # Send message to the charger
                 await self.ws.send(message)
@@ -220,17 +273,45 @@ class OCPP2WProxy:
                     # Actions the secondary may not send to the charger (default: charging profiles,
                     # so that only the primary controls the charging current). They are answered
                     # "Accepted" towards the secondary and never reach the charger.
-                    action = json.loads(message)[2]
+                    [_, _, action, payload] = json.loads(message)
+                    # The secondary's own transaction id for a connector is learned here too
+                    if payload.get("connectorId") and self.profile_tx(payload):
+                        self.set_secondary_tx(payload["connectorId"], self.profile_tx(payload))
                     blocked = [a.strip() for a in config.get("ext-server", "secondary_blocked_actions",
                                fallback="SetChargingProfile,ClearChargingProfile").split(",") if a.strip()]
                     if action in blocked:
                         logger.info(f"{self.charger_id} v (sec) : {action} blocked (only primary controls current)")
                         await self.send_secondary(json.dumps([3, message_id, {"status": "Accepted"}]))
                         continue
+                    # The sample interval belongs to the primary (its load balancing depends on
+                    # it). The secondary's wish only sets how often it gets MeterValues.
+                    if action == "ChangeConfiguration" and payload.get("key") == "MeterValueSampleInterval":
+                        try:
+                            self.sec.interval = int(payload.get("value"))
+                            self.sec.save()
+                        except (TypeError, ValueError):
+                            pass
+                        logger.info(f"{self.charger_id} v (sec) : MeterValueSampleInterval={payload.get('value')} kept in proxy, not sent to charger")
+                        await self.send_secondary(json.dumps([3, message_id, {"status": "Accepted"}]))
+                        continue
+                    if action == "TriggerMessage" and payload.get("requestedMessage") == "MeterValues":
+                        # let the requested values through the rate limit
+                        if payload.get("connectorId"):
+                            self.sec.last_meter.pop(payload["connectorId"], None)
+                        else:
+                            self.sec.last_meter.clear()
+                    if action == "RemoteStopTransaction":
+                        message = self.stop_for_charger(message)
                     # Record the message_id
                     self.secondary_call_ids.add(message_id)
                     # Send it to the charger
                     await self.ws.send(message)
+                elif message_type == OCPPMessageType.CallResult:
+                    # Only used to learn the secondary's transaction id
+                    connector = self.sec.starts.pop(message_id, None)
+                    tx = json.loads(message)[2].get("transactionId")
+                    if connector and tx is not None:
+                        self.set_secondary_tx(connector, tx)
                 # Note! We do not forward CallResults or CallErrors from the secondary server
                 # These are silently ignored.
         except Exception as e:
@@ -251,25 +332,151 @@ class OCPP2WProxy:
             except Exception:
                 pass
 
-    async def secondary_supervisor(self):
-        """Keep the connection to the secondary server up, reconnecting every 30 s."""
+    # --- Transactions: the charger uses the primary's transaction id. The secondary handed out
+    # its own id for the same session, so ids are translated on the way to and from it.
+
+    @staticmethod
+    def profile_tx(payload):
+        return payload.get("transactionId") or (payload.get("csChargingProfiles") or {}).get("transactionId")
+
+    def set_secondary_tx(self, connector, tx):
+        if self.sec.tx.get(connector) != tx:
+            self.sec.tx[connector] = tx
+            self.sec.save()
+            logger.info(f"{self.charger_id} secondary transaction id for connector {connector}: {tx}")
+
+    def learn_primary_tx(self, message):
+        """The primary's reply to StartTransaction gives the id that the charger will use."""
+        j = json.loads(message)
+        connector = self._prim_starts.pop(j[1], None)
+        if connector and j[0] == OCPPMessageType.CallResult and j[2].get("transactionId") is not None:
+            self.sec.prim_tx = {t: c for t, c in self.sec.prim_tx.items() if c != connector}
+            self.sec.prim_tx[j[2]["transactionId"]] = connector
+            self.sec.save()
+
+    def stop_for_charger(self, message):
+        j = json.loads(message)
+        connector = next((c for c, t in self.sec.tx.items() if t == j[3].get("transactionId")), None)
+        prim = next((t for t, c in self.sec.prim_tx.items() if c == connector), None)
+        if prim is not None:
+            j[3]["transactionId"] = prim
+        return json.dumps(j)
+
+    def translate_tx(self, j):
+        """Replace the charger's transaction id with the secondary's in MeterValues/StopTransaction."""
+        payload = j[3]
+        tx = payload.get("transactionId")
+        if tx is None:
+            return
+        connector = payload.get("connectorId") or self.sec.prim_tx.get(tx)
+        if connector in self.sec.tx:
+            payload["transactionId"] = self.sec.tx[connector]
+
+    async def call_to_secondary(self, message):
+        """Copy a Call from the charger to the secondary: rate limited, with translated ids."""
+        if not self._secondary_url:
+            return
+        j = json.loads(message)
+        action, payload = j[2], j[3]
+        if action == "MeterValues":
+            connector = payload.get("connectorId")
+            tx = payload.get("transactionId")
+            if tx is not None and connector and self.sec.prim_tx.get(tx) != connector:
+                self.sec.prim_tx = {t: c for t, c in self.sec.prim_tx.items() if c != connector}
+                self.sec.prim_tx[tx] = connector
+                self.sec.save()
+            periodic = all(v.get("context", "Sample.Periodic") == "Sample.Periodic"
+                           for m in payload.get("meterValue", []) for v in m.get("sampledValue", []))
+            if periodic:
+                limit = max(config.getint("ext-server", "secondary_meter_interval", fallback=30), min(self.sec.interval, 300))
+                now = time.monotonic()
+                last = self.sec.last_meter.get(connector)
+                if last is not None and now - last < limit - 2:
+                    return
+                if self.secondary_connection is not None:
+                    self.sec.last_meter[connector] = now
+            self.translate_tx(j)
+        elif action in ("StartTransaction", "StopTransaction"):
+            if action == "StartTransaction":
+                self._prim_starts[j[1]] = payload.get("connectorId")
+            if not any(q["msg"][1] == j[1] for q in self.sec.queue):
+                # the connector is noted now: a later session may have replaced it on delivery
+                connector = payload.get("connectorId") or self.sec.prim_tx.get(payload.get("transactionId"))
+                self.sec.queue = (self.sec.queue + [{"msg": j, "connector": connector}])[-50:]
+                self.sec.save()
+            self._queue_event.set()
+            return
+        await self.send_secondary(json.dumps(j))
+
+    async def queue_worker(self):
+        """Deliver Start/StopTransaction in order, also those from while the secondary was away."""
         while True:
-            try:
-                conn = await websockets.connect(uri=self._secondary_url, open_timeout=15, **self._sec_args)
-                self.secondary_connection = conn
-                logger.info(f"{self.charger_id} Connected to secondary server @ {self._secondary_url}")
-                # A secondary that (re)connects after the charger booted has missed its
-                # BootNotification. Replay it with a proxy-owned message id (reply is ignored).
-                boot = getattr(self, "_last_boot", None)
-                if boot:
-                    j = json.loads(boot)
-                    j[1] = "proxy-" + str(uuid.uuid4())
-                    await conn.send(json.dumps(j))
-                await self.receive_secondary_messages()
-            except Exception as e:
-                logger.warning(f"{self.charger_id} secondary unavailable: {e}")
-            self.secondary_connection = None
-            await asyncio.sleep(30)
+            await self._queue_event.wait()
+            self._queue_event.clear()
+            while self.sec.queue and self.secondary_connection is not None:
+                j = json.loads(json.dumps(self.sec.queue[0]["msg"]))
+                connector = self.sec.queue[0]["connector"]
+                if j[2] == "StartTransaction":
+                    self.sec.tx.pop(connector, None)
+                    self.sec.starts[j[1]] = connector
+                elif connector in self.sec.tx:
+                    j[3]["transactionId"] = self.sec.tx[connector]
+                await self.send_secondary(json.dumps(j))
+                if self.secondary_connection is None:
+                    break   # not delivered, kept in the queue until the next connection
+                if j[2] == "StartTransaction":
+                    for _ in range(50):     # wait for the id, a following stop needs it
+                        if j[1] not in self.sec.starts:
+                            break
+                        await asyncio.sleep(0.2)
+                if self.sec.queue and self.sec.queue[0]["msg"][1] == j[1]:
+                    self.sec.queue.pop(0)
+                self.sec.save()
+
+    async def secondary_supervisor(self):
+        """Keep the connection to the secondary server up. Waits 30 s between attempts, doubling
+        to 15 min while it refuses, so a rate-limited charger is not kept banned by the proxy."""
+        worker = asyncio.create_task(self.queue_worker())
+        delay = 30
+        try:
+            while True:
+                wait = self.sec.not_before - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                connected = 0
+                banned = False
+                try:
+                    conn = await websockets.connect(uri=self._secondary_url, open_timeout=15, **self._sec_args)
+                    connected = time.monotonic()
+                    self.secondary_connection = conn
+                    logger.info(f"{self.charger_id} Connected to secondary server @ {self._secondary_url}")
+                    # A secondary that (re)connects after the charger booted has missed its
+                    # BootNotification. Replay it with a proxy-owned message id (reply is ignored).
+                    boot = getattr(self, "_last_boot", None)
+                    if boot:
+                        j = json.loads(boot)
+                        j[1] = str(uuid.uuid4())
+                        await conn.send(json.dumps(j))
+                    for status in list(self._last_status.values()):
+                        j = json.loads(status)
+                        j[1] = str(uuid.uuid4())
+                        await conn.send(json.dumps(j))
+                    self._queue_event.set()
+                    await self.receive_secondary_messages()
+                    if "ban" in (conn.close_reason or "").lower():
+                        banned = True
+                except Exception as e:
+                    logger.warning(f"{self.charger_id} secondary unavailable: {e}")
+                self.secondary_connection = None
+                if banned:
+                    delay = 900
+                elif connected and time.monotonic() - connected > 300:
+                    delay = 30
+                logger.info(f"{self.charger_id} next attempt to reach the secondary in {delay} s")
+                self.sec.not_before = time.monotonic() + delay
+                delay = min(delay * 2, 900)
+        finally:
+            worker.cancel()
 
     async def watchdog(self):
         """Watch time vs. timestamp updated by receiving messages from charger."""
