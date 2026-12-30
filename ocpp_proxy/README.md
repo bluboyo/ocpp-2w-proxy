@@ -19,3 +19,8 @@ OCPP actions from the secondary server that never reach the charger (default `Se
 - Transaction ids: the charger uses the primary's id. The proxy translates to and from the secondary's id, so sessions and remote stop keep working there.
 - Start/StopTransaction are queued (saved in `/data`) while the secondary is away and delivered in order afterwards.
 - Reconnect attempts back off from 30 s to 15 min while the secondary refuses.
+
+## 1.3.0
+- Calls to the charger are sent one at a time, the primary's first. A charger refuses overlapping calls, which could leave the primary's start-up half done and load balancing silently off. The secondary is connected once the primary has set its limits (at most 45 s later).
+- `balancing_timeout` (default 90 s, 0 = off): if the primary has not had a charging limit accepted within this time, or its limits are refused for as long, or it stops replying for 2 min, the proxy drops the connections so that the charger reconnects and the primary starts over. At once the first time, then after 5, 10, 20, 40 and at most 60 min.
+- Status in Home Assistant through MQTT discovery (needs the Mosquitto add-on): load balancing problem and status, current limit per connector, secondary connected, number of automatic restarts. If the add-on stops, the entities become unavailable.

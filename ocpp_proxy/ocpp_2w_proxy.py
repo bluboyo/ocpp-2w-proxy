@@ -17,6 +17,9 @@ import uuid
 import argparse
 import configparser
 
+import status
+from status import Balance
+
 __version__ = "0.1.0"
 
 config = configparser.ConfigParser()
@@ -106,6 +109,20 @@ class OCPP2WProxy:
         self.primary_call_ids = set()
         self.secondary_call_ids = set()
         self.sec = SecondaryState.get(charger_id)
+        self.balance = Balance.get(charger_id)
+        # Seconds the primary has to set a charging limit after connecting. 0 = do not check.
+        self.balancing_timeout = config.getint("ext-server", "balancing_timeout", fallback=0)
+        self.primary_connection = None
+        self.secondary_connection = None
+        # Calls waiting to be sent to the charger, see charger_call_worker()
+        self._calls = {"prim": [], "sec": []}
+        self._calls_event = asyncio.Event()
+        self._reply_event = asyncio.Event()
+        self._outstanding = None
+        self._profiles = {}             # message id -> (connector, limit), SetChargingProfile awaiting reply
+        self._profile_ok = asyncio.Event()
+        self._rejected_at = None        # time of a refused profile not yet followed by an accepted one
+        self._unanswered_since = None   # oldest Call that the primary has not reacted to
 
         # Insert new OCPP2WProxy instance in the (static) dict of instances.
         self.proxy_list[charger_id] = self
@@ -154,11 +171,11 @@ class OCPP2WProxy:
                 subprotocols=[subprotocols],
             )
             logger.info(f"Connected to primary server @ {primary_url}")
+            self.balance.set_state(status.STARTING)
 
             # The secondary server is optional. It is connected (and reconnected) in the
             # background by secondary_supervisor(), so an outage there never takes down the
             # charger's connection to the primary server.
-            self.secondary_connection = None
             self._prim_starts = {}
             self._last_status = {}
             self._queue_event = asyncio.Event()
@@ -176,6 +193,9 @@ class OCPP2WProxy:
             self.tasks.append(asyncio.create_task(self.receive_primary_messages()))
             if self._secondary_url:
                 self.tasks.append(asyncio.create_task(self.secondary_supervisor()))
+            self.tasks.append(asyncio.create_task(self.charger_call_worker()))
+            if self.balancing_timeout:
+                self.tasks.append(asyncio.create_task(self.balance_watch()))
             #self.tasks.append(asyncio.create_task(self.watchdog()))
 
             # Wait for tasks to complete
@@ -200,6 +220,12 @@ class OCPP2WProxy:
         except Exception as e:
             logger.error(f"{self.charger_id} Unexpected error: {e}")
         finally:
+            if OCPP2WProxy.proxy_list.get(self.charger_id) is self:
+                self.balance.set_secondary(False)
+                if self.primary_connection is None:
+                    self.balance.set_state(status.SILENT)
+                elif self.balance.state in (status.OK, status.STARTING):
+                    self.balance.set_state(status.WAITING)
             # Always close stuff. close is well tempered, so can close even if not stablished
             await self.close()
 
@@ -218,12 +244,18 @@ class OCPP2WProxy:
                 # If it is a Call (2), we will send it to both primary and secondary (if connected)
                 if message_type == OCPPMessageType.Call:
                     await self.primary_connection.send(message)
+                    if self._unanswered_since is None:
+                        self._unanswered_since = time.monotonic()
                     if '"BootNotification"' in message:
                         self._last_boot = message
                     elif '"StatusNotification"' in message:
                         self._last_status[json.loads(message)[3].get("connectorId")] = message
                     await self.call_to_secondary(message)
                 elif message_type == OCPPMessageType.CallResult or message_type == OCPPMessageType.CallError:
+                    if message_id == self._outstanding:
+                        self._reply_event.set()
+                    if message_id in self._profiles:
+                        self.profile_reply(message)
                     if message_id in self.primary_call_ids:
                         logger.info(f"{self.charger_id} ^ : Result/Error forwarded to primary")
                         self.primary_call_ids.remove(message_id)
@@ -245,13 +277,16 @@ class OCPP2WProxy:
                 # Wait for a message from the primary server
                 message = await self.primary_connection.recv()
                 logger.info(f"{self.charger_id} v (prim) : {message}")
+                self._unanswered_since = None
 
                 [message_type, message_id] = OCPP2WProxy.decode_ocpp_message(message)
                 if message_type == OCPPMessageType.Call:
                     # Record the message_id 
                     self.primary_call_ids.add(message_id)
-                else:
-                    self.learn_primary_tx(message)
+                    self.note_profile(message)
+                    self.queue_call("prim", message_id, message)
+                    continue
+                self.learn_primary_tx(message)
 
                 # Send message to the charger
                 await self.ws.send(message)
@@ -305,7 +340,7 @@ class OCPP2WProxy:
                     # Record the message_id
                     self.secondary_call_ids.add(message_id)
                     # Send it to the charger
-                    await self.ws.send(message)
+                    self.queue_call("sec", message_id, message)
                 elif message_type == OCPPMessageType.CallResult:
                     # Only used to learn the secondary's transaction id
                     connector = self.sec.starts.pop(message_id, None)
@@ -316,6 +351,78 @@ class OCPP2WProxy:
                 # These are silently ignored.
         except Exception as e:
             logger.error(f"{self.charger_id} Error in receive_secondary_messages: {e}")
+
+    # --- Calls to the charger. Two servers know nothing of each other, but a charger handles one
+    # Call at a time and refuses the next ("A request is already handled"). So they are sent one
+    # by one, the primary's first.
+
+    def queue_call(self, source, message_id, message):
+        self._calls[source].append((message_id, message))
+        self._calls_event.set()
+
+    async def charger_call_worker(self):
+        while True:
+            queue = self._calls["prim"] or self._calls["sec"]
+            if not queue:
+                self._calls_event.clear()
+                await self._calls_event.wait()
+                continue
+            message_id, message = queue.pop(0)
+            self._reply_event.clear()
+            self._outstanding = message_id
+            await self.ws.send(message)
+            try:
+                await asyncio.wait_for(self._reply_event.wait(), 30)
+            except asyncio.TimeoutError:
+                logger.warning(f"{self.charger_id} no reply from the charger within 30 s to {message[:120]}")
+            self._outstanding = None
+
+    # --- Load balancing: is the primary really controlling the current?
+
+    def note_profile(self, message):
+        [_, message_id, action, payload] = json.loads(message)
+        if action == "SetChargingProfile":
+            try:
+                limit = payload["csChargingProfiles"]["chargingSchedule"]["chargingSchedulePeriod"][0]["limit"]
+            except (KeyError, IndexError, TypeError):
+                limit = None
+            self._profiles[message_id] = (payload.get("connectorId"), limit)
+
+    def profile_reply(self, message):
+        j = json.loads(message)
+        connector, limit = self._profiles.pop(j[1])
+        if j[0] == OCPPMessageType.CallResult and j[2].get("status") == "Accepted":
+            self._rejected_at = None
+            self._profile_ok.set()
+            self.balance.set_limit(connector, limit)
+            self.balance.set_state(status.OK)
+        else:
+            logger.warning(f"{self.charger_id} charger refused the primary's limit: {message}")
+            if self._rejected_at is None:
+                self._rejected_at = time.monotonic()
+
+    async def balance_watch(self):
+        """Returns (which closes all connections, so that the charger reconnects and the primary
+        starts over) when the primary is not controlling the current."""
+        started = time.monotonic()
+        while True:
+            await asyncio.sleep(1)
+            now = time.monotonic()
+            self.balance.stable()
+            if self._unanswered_since and now - self._unanswered_since > config.getint("ext-server", "silent_timeout", fallback=120):
+                problem = status.SILENT
+            elif not self._profile_ok.is_set() and now - started > self.balancing_timeout:
+                problem = status.STUCK
+            elif self._rejected_at and now - self._rejected_at > self.balancing_timeout:
+                problem = status.STUCK
+            else:
+                if self._profile_ok.is_set() and not self._rejected_at:
+                    self.balance.set_state(status.OK)
+                continue
+            self.balance.set_state(problem)
+            if self.balance.may_recover():
+                logger.warning(f"{self.charger_id} restarting the connections to get load balancing going")
+                return
 
     async def send_secondary(self, message):
         """Send to the secondary server if connected. A failure only drops the secondary link."""
@@ -439,6 +546,12 @@ class OCPP2WProxy:
         worker = asyncio.create_task(self.queue_worker())
         delay = 30
         try:
+            if self.balancing_timeout:
+                # let the primary get its limits in place first
+                try:
+                    await asyncio.wait_for(self._profile_ok.wait(), 45)
+                except asyncio.TimeoutError:
+                    pass
             while True:
                 wait = self.sec.not_before - time.monotonic()
                 if wait > 0:
@@ -449,6 +562,7 @@ class OCPP2WProxy:
                     conn = await websockets.connect(uri=self._secondary_url, open_timeout=15, **self._sec_args)
                     connected = time.monotonic()
                     self.secondary_connection = conn
+                    self.balance.set_secondary(True)
                     logger.info(f"{self.charger_id} Connected to secondary server @ {self._secondary_url}")
                     # A secondary that (re)connects after the charger booted has missed its
                     # BootNotification. Replay it with a proxy-owned message id (reply is ignored).
@@ -468,6 +582,7 @@ class OCPP2WProxy:
                 except Exception as e:
                     logger.warning(f"{self.charger_id} secondary unavailable: {e}")
                 self.secondary_connection = None
+                self.balance.set_secondary(False)
                 if banned:
                     delay = 900
                 elif connected and time.monotonic() - connected > 300:
@@ -543,6 +658,15 @@ async def main():
     for logger_name in config["logging"]:
         logger.warning(f'Setting log level for {logger_name} to {config.get("logging", logger_name)}')
         logging.getLogger(logger_name).setLevel(level=config.get("logging", logger_name))
+
+    # Status to Home Assistant over MQTT: broker from [mqtt], otherwise from the Supervisor
+    if config.has_section("mqtt"):
+        Balance.publisher = status.MqttPublisher(dict(config["mqtt"]))
+    elif os.environ.get("SUPERVISOR_TOKEN"):
+        Balance.publisher = status.MqttPublisher()
+    for charger_id in config.get("host", "allowed_chargers", fallback="").split(","):
+        if charger_id.strip():
+            Balance.get(charger_id.strip())
 
     # Get host config
     host = config.get("host", "addr")

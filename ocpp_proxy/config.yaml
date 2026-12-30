@@ -1,5 +1,5 @@
 name: OCPP-proxy (Aura)
-version: "1.2.0"
+version: "1.3.0"
 slug: ocpp_proxy
 description: Two-way OCPP 1.6J proxy – one charger to two central systems (primary controls, secondary gets a copy). Based on ocpp-balanz/ocpp-2w-proxy with fixes.
 url: https://github.com/bluboyo/ocpp-2w-proxy
@@ -9,6 +9,8 @@ arch:
 startup: application
 boot: auto
 init: false
+services:
+  - mqtt:want
 ports:
   8321/tcp: 8321
 ports_description:
@@ -19,6 +21,7 @@ options:
   allowed_chargers: ""
   secondary_blocked_actions: "SetChargingProfile,ClearChargingProfile"
   secondary_meter_interval: 30
+  balancing_timeout: 90
   log_level: "INFO"
 schema:
   primary_server: str
@@ -26,4 +29,5 @@ schema:
   allowed_chargers: str?
   secondary_blocked_actions: str?
   secondary_meter_interval: int(10,3600)?
+  balancing_timeout: int(0,3600)?
   log_level: list(DEBUG|INFO|WARNING|ERROR)
